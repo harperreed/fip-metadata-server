@@ -242,8 +242,10 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("received null response from FIP API for %s", param)
 	}
 
+	// Read the clock after the schedule: fetching it can take seconds.
+	songs := schedule(station)
 	heardAt := clock().Add(-streamDelay).Unix()
-	applySchedule(rawResponse, schedule(station), heardAt)
+	applySchedule(rawResponse, songs, heardAt)
 
 	transformed := transformResponse(rawResponse, param)
 

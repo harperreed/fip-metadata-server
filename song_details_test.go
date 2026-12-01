@@ -479,3 +479,22 @@ func TestSlowScheduleDoesNotHoldUpTheLiveAnswer(t *testing.T) {
 		t.Errorf("no schedule arrived, so no album expected, got %v", now["album"])
 	}
 }
+
+func TestLiveSongNotShownBeforeTheListenerHearsIt(t *testing.T) {
+	// The live answer can name a song within seconds of its start in the
+	// studio, while listeners still hear the song before it.
+	fakeAPI(t, `{
+	  "now": {"firstLine": "Second Song", "secondLine": "Second Author", "songUuid": "song-2",
+	          "startTime": 1700000300, "endTime": 1700000600},
+	  "next": [], "prev": []
+	}`, scheduleJSON)
+	setClock(t, 1700000303)
+
+	resp := fetchTracks(t, "fip_rock")
+	if got := title(t, track(t, resp, "now"), "firstLine"); got != "First Song" {
+		t.Errorf("now.firstLine.title = %q, want First Song, which is still heard", got)
+	}
+	if got := title(t, track(t, resp, "next"), "firstLine"); got != "Second Song" {
+		t.Errorf("next.firstLine.title = %q, want Second Song", got)
+	}
+}

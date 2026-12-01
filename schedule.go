@@ -179,8 +179,9 @@ func parseSchedule(data []byte) ([]scheduledSong, error) {
 }
 
 // applySchedule improves a live answer in place with the channel's schedule:
-//   - a "now" that is a placeholder, or a song that has already ended, gives
-//     way to the song the schedule has on air (the live answer names a new
+//   - a "now" that is a placeholder, or a song that has already ended or
+//     that the listener does not hear yet, gives way to the song the schedule
+//     has on air (the live answer names a new
 //     song up to a minute or more after it started);
 //   - a "next" that is a placeholder, or that does not start after "now"
 //     (the late live answer's "next" is the song that just became "now"),
@@ -231,10 +232,12 @@ func applySchedule(raw map[string]interface{}, songs []scheduledSong, at int64) 
 	}
 }
 
-// onAir tells whether a live track is a song or programme that has not ended.
-// A placeholder ("Le direct") has no start time and is never on air.
+// onAir tells whether a live track is a song or programme that has started
+// and has not ended. A placeholder ("Le direct") has no start time and is
+// never on air.
 func onAir(track map[string]interface{}, at int64) bool {
-	if _, ok := unixField(track, "startTime"); !ok {
+	start, ok := unixField(track, "startTime")
+	if !ok || start > at {
 		return false
 	}
 	end, ok := unixField(track, "endTime")
