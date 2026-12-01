@@ -4,7 +4,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,7 +174,7 @@ func TestFetchMetadata(t *testing.T) {
 
 	// Override baseURL to point to test server
 	originalBaseURL := baseURL
-	baseURL = ts.server.URL + "/livemeta/live"
+	baseURL = ts.server.URL + "/livemeta"
 	defer func() { baseURL = originalBaseURL }()
 
 	param := "fip_rock"
@@ -430,7 +429,7 @@ func TestStationNames(t *testing.T) {
 
 			// Override baseURL to point to test server
 			originalBaseURL := baseURL
-			baseURL = ts.server.URL + "/livemeta/live"
+			baseURL = ts.server.URL + "/livemeta"
 			defer func() { baseURL = originalBaseURL }()
 
 			data, err := fetchMetadata(station)
@@ -481,15 +480,13 @@ func TestStationMap(t *testing.T) {
 
 func TestBuildURL(t *testing.T) {
 	// Verify URL construction for a known station
-	station := stationMap["fip_rock"]
-	url := fmt.Sprintf("%s/%d/%s", baseURL, station.ID, station.Format)
+	url := liveURL(stationMap["fip_rock"])
 	expected := "https://api.radiofrance.fr/livemeta/live/64/webrf_webradio_player"
 	if url != expected {
 		t.Errorf("expected URL %s, got %s", expected, url)
 	}
 
-	station = stationMap["fip"]
-	url = fmt.Sprintf("%s/%d/%s", baseURL, station.ID, station.Format)
+	url = liveURL(stationMap["fip"])
 	expected = "https://api.radiofrance.fr/livemeta/live/7/webrf_fip_player"
 	if url != expected {
 		t.Errorf("expected URL %s, got %s", expected, url)

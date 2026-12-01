@@ -1,3 +1,5 @@
+// ABOUTME: HTTP server that serves now-playing metadata for FIP and its webradios.
+// ABOUTME: Reshapes Radio France's live answer, adds stream URLs and song details, and caches it.
 package main
 
 import (
@@ -39,7 +41,14 @@ var (
 	cache      = make(map[string]CachedResponse)
 	cacheMutex sync.Mutex
 	cacheTTL   = 1 * time.Second // Cache Time-To-Live
-	baseURL    = "https://api.radiofrance.fr/livemeta/live"
+	baseURL    = "https://api.radiofrance.fr/livemeta"
+
+	// httpClient is shared by every request to Radio France. Fetches run under
+	// the cache lock, so a request without a timeout could stall every client.
+	httpClient = &http.Client{Timeout: 10 * time.Second}
+
+	// clock tells the current time; tests replace it.
+	clock = time.Now
 
 	// stationMap maps channel names to their Radio France station IDs and API formats.
 	// The main FIP station uses "webrf_fip_player"; webradios use "webrf_webradio_player".
@@ -96,6 +105,11 @@ func streamSources(station string) []interface{} {
 		})
 	}
 	return sources
+}
+
+// liveURL is the address of a channel's now-playing answer.
+func liveURL(station stationConfig) string {
+	return fmt.Sprintf("%s/live/%d/%s", baseURL, station.ID, station.Format)
 }
 
 func main() {
@@ -205,40 +219,9 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("unknown station: %s", param)
 	}
 
-	url := fmt.Sprintf("%s/%d/%s", baseURL, station.ID, station.Format)
-	log.Printf("Fetching data from: %s\n", url)
-
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error creating request for %s: %v", param, err)
-	}
-	req.Header.Set("Accept-Encoding", "gzip, deflate")
-
-	resp, err := client.Do(req)
+	data, err := fetchBody(liveURL(station))
 	if err != nil {
 		return nil, fmt.Errorf("error fetching data for %s: %v", param, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("received non-200 response code for %s: %d", param, resp.StatusCode)
-	}
-
-	// Handle gzip-compressed responses
-	var reader io.Reader = resp.Body
-	if resp.Header.Get("Content-Encoding") == "gzip" {
-		gzReader, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("error creating gzip reader for %s: %v", param, err)
-		}
-		defer gzReader.Close()
-		reader = gzReader
-	}
-
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("error reading response body for %s: %v", param, err)
 	}
 
 	var rawResponse map[string]interface{}
@@ -250,6 +233,8 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("received null response from FIP API for %s", param)
 	}
 
+	applySchedule(rawResponse, fetchSchedule(station), clock().Unix())
+
 	transformed := transformResponse(rawResponse, param)
 
 	result, err := json.Marshal(transformed)
@@ -258,6 +243,44 @@ var fetchMetadata = func(param string) ([]byte, error) {
 	}
 
 	return result, nil
+}
+
+// fetchBody gets a Radio France answer and returns its body, unpacked.
+func fetchBody(url string) ([]byte, error) {
+	log.Printf("Fetching data from: %s\n", url)
+
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("error creating request: %v", err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("received non-200 response code: %d", resp.StatusCode)
+	}
+
+	// Handle gzip-compressed responses
+	var reader io.Reader = resp.Body
+	if resp.Header.Get("Content-Encoding") == "gzip" {
+		gzReader, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("error creating gzip reader: %v", err)
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("error reading response body: %v", err)
+	}
+	return data, nil
 }
 
 const visualBaseURL = "https://www.radiofrance.fr/pikapi/images"
@@ -294,6 +317,13 @@ func transformTrack(track map[string]interface{}) map[string]interface{} {
 	}
 	if v, ok := track["songUuid"]; ok {
 		result["songUuid"] = v
+	}
+
+	// Preserve the song details the schedule added
+	for _, key := range songDetailKeys {
+		if v, ok := track[key]; ok {
+			result[key] = v
+		}
 	}
 
 	return result

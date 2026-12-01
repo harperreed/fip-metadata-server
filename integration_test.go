@@ -1,3 +1,5 @@
+// ABOUTME: Integration tests that call the real Radio France API.
+// ABOUTME: They run only with INTEGRATION_TESTS=1.
 package main
 
 import (
@@ -52,6 +54,7 @@ func TestIntegrationSuite(t *testing.T) {
 	}{
 		{"FetchMetadata", testFetchMetadata},
 		{"AllStations", testAllStations},
+		{"Schedule", testSchedule},
 		{"Caching", testCaching},
 		{"ConcurrentRequests", testConcurrentRequests},
 	}
@@ -126,6 +129,20 @@ func testAllStations(t *testing.T, cfg *TestIntegrationConfig) {
 				}
 			}
 		})
+	}
+}
+
+// testSchedule checks that Radio France still serves the schedule in the
+// shape the song details are read from.
+func testSchedule(t *testing.T, cfg *TestIntegrationConfig) {
+	songs := fetchSchedule(stationMap["fip_rock"])
+	if len(songs) == 0 {
+		t.Fatal("expected the schedule of fip_rock to list songs")
+	}
+	for _, song := range songs {
+		if song.SongID == "" || song.Title == "" || song.End <= song.Start {
+			t.Errorf("schedule song is incomplete: %+v", song)
+		}
 	}
 }
 
