@@ -121,8 +121,10 @@ func parseSchedule(data []byte) ([]scheduledSong, error) {
 //   - a "now" that is a placeholder, or a song that has already ended, gives
 //     way to the song the schedule has on air (the live answer names a new
 //     song up to a minute or more after it started);
-//   - a "next" that is a placeholder gives way to the song the schedule
-//     announces after "now";
+//   - a "next" that is a placeholder, or that does not start after "now"
+//     (the late live answer's "next" is the song that just became "now"),
+//     gives way to the song the schedule announces after "now"; without
+//     such a song a "next" that repeats "now" is dropped;
 //   - every track the schedule knows gets its details (songDetailKeys).
 //
 // at is the current time in Unix seconds.
@@ -140,11 +142,17 @@ func applySchedule(raw map[string]interface{}, songs []scheduledSong, at int64) 
 	}
 
 	next := firstTrack(raw["next"])
-	if trackSongID(next) == "" {
-		if start, ok := unixField(now, "startTime"); ok {
-			if song := songAfter(songs, start); song != nil {
+	if nowStart, ok := unixField(now, "startTime"); ok {
+		nextStart, timed := unixField(next, "startTime")
+		announced := trackSongID(next) != ""
+		overtaken := announced && timed && nextStart <= nowStart
+		if !announced || overtaken {
+			if song := songAfter(songs, nowStart, at); song != nil {
 				next = song.liveTrack()
 				raw["next"] = []interface{}{next}
+			} else if overtaken {
+				next = nil
+				delete(raw, "next")
 			}
 		}
 	}
@@ -183,10 +191,11 @@ func songAt(songs []scheduledSong, at int64) *scheduledSong {
 	return nil
 }
 
-// songAfter returns the first song that starts after the given time, or nil.
-func songAfter(songs []scheduledSong, start int64) *scheduledSong {
+// songAfter returns the first song that starts after the given start and has
+// not ended at the given time, or nil.
+func songAfter(songs []scheduledSong, start, at int64) *scheduledSong {
 	for i := range songs {
-		if songs[i].Start > start {
+		if songs[i].Start > start && songs[i].End > at {
 			return &songs[i]
 		}
 	}

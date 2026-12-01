@@ -301,3 +301,70 @@ func TestLiveAnswerServedWithoutSchedule(t *testing.T) {
 		})
 	}
 }
+
+func TestNextMovesOnWhenItsSongBecomesNow(t *testing.T) {
+	// The live answer is late: its "now" has ended and its "next" is on air.
+	live := `{
+	  "now": {"firstLine": "First Song", "secondLine": "First Artist", "songUuid": "song-1",
+	          "startTime": 1700000000, "endTime": 1700000300},
+	  "next": [{"firstLine": "Second Song", "secondLine": "Second Author", "songUuid": "song-2",
+	            "startTime": 1700000300, "endTime": 1700000600}],
+	  "prev": []
+	}`
+
+	t.Run("the schedule announces what follows", func(t *testing.T) {
+		fakeAPI(t, live, scheduleJSON)
+		setClock(t, 1700000360)
+
+		resp := fetchTracks(t, "fip_rock")
+		if got := title(t, track(t, resp, "now"), "firstLine"); got != "Second Song" {
+			t.Fatalf("now.firstLine.title = %q, want Second Song", got)
+		}
+		if got := title(t, track(t, resp, "next"), "firstLine"); got != "Third Song" {
+			t.Errorf("next.firstLine.title = %q, want Third Song, not the song now on air", got)
+		}
+	})
+
+	t.Run("the schedule ends with the song on air", func(t *testing.T) {
+		twoSongs := `{"steps": {
+		  "a": {"embedType": "song", "title": "First Song", "songId": "song-1",
+		        "start": 1700000000, "end": 1700000300},
+		  "b": {"embedType": "song", "title": "Second Song", "songId": "song-2",
+		        "start": 1700000300, "end": 1700000600}
+		}}`
+		fakeAPI(t, live, twoSongs)
+		setClock(t, 1700000360)
+
+		resp := fetchTracks(t, "fip_rock")
+		if got := title(t, track(t, resp, "now"), "firstLine"); got != "Second Song" {
+			t.Fatalf("now.firstLine.title = %q, want Second Song", got)
+		}
+		if next, ok := resp["next"]; ok {
+			t.Errorf("next must not repeat the song on air, got %v", next)
+		}
+	})
+}
+
+func TestNextSkipsSongsThatHaveEnded(t *testing.T) {
+	// Between two scheduled songs nothing is on air, so the ended live "now"
+	// stays. The song after it has ended too and must not be announced.
+	gapped := `{"steps": {
+	  "a": {"embedType": "song", "title": "First Song", "songId": "song-1",
+	        "start": 1700000000, "end": 1700000300},
+	  "b": {"embedType": "song", "title": "Second Song", "songId": "song-2",
+	        "start": 1700000300, "end": 1700000600},
+	  "c": {"embedType": "song", "title": "Third Song", "songId": "song-3",
+	        "start": 1700000700, "end": 1700000900}
+	}}`
+	fakeAPI(t, `{
+	  "now": {"firstLine": "First Song", "secondLine": "First Artist", "songUuid": "song-1",
+	          "startTime": 1700000000, "endTime": 1700000300},
+	  "next": [], "prev": []
+	}`, gapped)
+	setClock(t, 1700000650)
+
+	resp := fetchTracks(t, "fip_rock")
+	if got := title(t, track(t, resp, "next"), "firstLine"); got != "Third Song" {
+		t.Errorf("next.firstLine.title = %q, want Third Song", got)
+	}
+}
