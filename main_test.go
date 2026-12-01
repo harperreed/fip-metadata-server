@@ -22,6 +22,9 @@ type TestServer struct {
 
 // NewTestServer creates and returns a test server that mimics the Radio France livemeta API
 func NewTestServer() *TestServer {
+	// A schedule remembered from an earlier test (the integration suite keeps
+	// real ones) would be applied to this server's live answer.
+	forgetSchedules()
 	ts := &TestServer{}
 	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The new API path format is /livemeta/live/{stationId}/{format}
