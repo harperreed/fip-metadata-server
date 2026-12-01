@@ -4,10 +4,11 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,9 @@ type TestServer struct {
 
 // NewTestServer creates and returns a test server that mimics the Radio France livemeta API
 func NewTestServer() *TestServer {
+	// A schedule remembered from an earlier test (the integration suite keeps
+	// real ones) would be applied to this server's live answer.
+	forgetSchedules()
 	ts := &TestServer{}
 	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The new API path format is /livemeta/live/{stationId}/{format}
@@ -175,7 +179,7 @@ func TestFetchMetadata(t *testing.T) {
 
 	// Override baseURL to point to test server
 	originalBaseURL := baseURL
-	baseURL = ts.server.URL + "/livemeta/live"
+	baseURL = ts.server.URL + "/livemeta"
 	defer func() { baseURL = originalBaseURL }()
 
 	param := "fip_rock"
@@ -430,7 +434,7 @@ func TestStationNames(t *testing.T) {
 
 			// Override baseURL to point to test server
 			originalBaseURL := baseURL
-			baseURL = ts.server.URL + "/livemeta/live"
+			baseURL = ts.server.URL + "/livemeta"
 			defer func() { baseURL = originalBaseURL }()
 
 			data, err := fetchMetadata(station)
@@ -481,17 +485,92 @@ func TestStationMap(t *testing.T) {
 
 func TestBuildURL(t *testing.T) {
 	// Verify URL construction for a known station
-	station := stationMap["fip_rock"]
-	url := fmt.Sprintf("%s/%d/%s", baseURL, station.ID, station.Format)
+	url := liveURL(stationMap["fip_rock"])
 	expected := "https://api.radiofrance.fr/livemeta/live/64/webrf_webradio_player"
 	if url != expected {
 		t.Errorf("expected URL %s, got %s", expected, url)
 	}
 
-	station = stationMap["fip"]
-	url = fmt.Sprintf("%s/%d/%s", baseURL, station.ID, station.Format)
+	url = liveURL(stationMap["fip"])
 	expected = "https://api.radiofrance.fr/livemeta/live/7/webrf_fip_player"
 	if url != expected {
 		t.Errorf("expected URL %s, got %s", expected, url)
+	}
+}
+
+// resetCache empties the response cache for one test.
+func resetCache(t *testing.T) {
+	t.Helper()
+	cacheMutex.Lock()
+	cache = make(map[string]CachedResponse)
+	cacheMutex.Unlock()
+}
+
+func TestSlowStationDoesNotBlockOtherStations(t *testing.T) {
+	resetCache(t)
+	originalFetchMetadata := fetchMetadata
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	fetchMetadata = func(param string) ([]byte, error) {
+		if param == "fip" {
+			close(entered)
+			<-release
+		}
+		return []byte(`{"stationName":"` + param + `"}`), nil
+	}
+	slowDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(release)
+		<-slowDone
+		fetchMetadata = originalFetchMetadata
+	})
+
+	go func() {
+		defer close(slowDone)
+		_, _, _ = getCachedData("fip")
+	}()
+	<-entered
+
+	answered := make(chan error, 1)
+	go func() {
+		_, _, err := getCachedData("fip_rock")
+		answered <- err
+	}()
+
+	select {
+	case err := <-answered:
+		if err != nil {
+			t.Errorf("getCachedData(fip_rock) returned an error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("fip_rock waited for the slow fetch of fip")
+	}
+}
+
+func TestConcurrentRequestsForAStationShareOneFetch(t *testing.T) {
+	resetCache(t)
+	originalFetchMetadata := fetchMetadata
+	t.Cleanup(func() { fetchMetadata = originalFetchMetadata })
+	var fetches atomic.Int64
+	fetchMetadata = func(param string) ([]byte, error) {
+		fetches.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		return []byte(`{"stationName":"` + param + `"}`), nil
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := getCachedData("fip_jazz"); err != nil {
+				t.Errorf("getCachedData returned an error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := fetches.Load(); got != 1 {
+		t.Errorf("8 requests at once made %d fetches, want 1", got)
 	}
 }

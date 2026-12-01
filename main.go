@@ -1,7 +1,10 @@
+// ABOUTME: HTTP server that serves now-playing metadata for FIP and its webradios.
+// ABOUTME: Reshapes Radio France's live answer, adds stream URLs and song details, and caches it.
 package main
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -39,7 +42,14 @@ var (
 	cache      = make(map[string]CachedResponse)
 	cacheMutex sync.Mutex
 	cacheTTL   = 1 * time.Second // Cache Time-To-Live
-	baseURL    = "https://api.radiofrance.fr/livemeta/live"
+	baseURL    = "https://api.radiofrance.fr/livemeta"
+
+	// liveTimeout bounds a request for a channel's now-playing answer. The
+	// channel's other requests wait for it, so it must not hang.
+	liveTimeout = 10 * time.Second
+
+	// clock tells the current time; tests replace it.
+	clock = time.Now
 
 	// stationMap maps channel names to their Radio France station IDs and API formats.
 	// The main FIP station uses "webrf_fip_player"; webradios use "webrf_webradio_player".
@@ -96,6 +106,11 @@ func streamSources(station string) []interface{} {
 		})
 	}
 	return sources
+}
+
+// liveURL is the address of a channel's now-playing answer.
+func liveURL(station stationConfig) string {
+	return fmt.Sprintf("%s/live/%d/%s", baseURL, station.ID, station.Format)
 }
 
 func main() {
@@ -166,34 +181,42 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 }
 
+// stationLocks holds one lock per channel. A channel's lock makes its
+// requests share one fetch, and a slow fetch holds up that channel only.
+var stationLocks = func() map[string]*sync.Mutex {
+	locks := make(map[string]*sync.Mutex, len(stationMap))
+	for station := range stationMap {
+		locks[station] = &sync.Mutex{}
+	}
+	return locks
+}()
+
 func getCachedData(param string) ([]byte, string, error) {
-	cacheMutex.Lock()
-	defer cacheMutex.Unlock()
-
-	log.Printf("Checking cache for param: %s\n", param)
-
-	// Check if data is cached and still valid
-	if cachedResponse, found := cache[param]; found {
-		if time.Since(cachedResponse.CachedAt) < cacheTTL {
-			log.Printf("Cache hit for param: %s\n", param)
-			return cachedResponse.Data, generateETag(cachedResponse.Data), nil
-		}
-		// Remove stale cache
-		log.Printf("Cache expired for param: %s, fetching new data\n", param)
-		delete(cache, param)
-	} else {
-		log.Printf("Cache miss for param: %s\n", param)
+	// An unknown channel has no lock: its fetch fails without a request.
+	if lock, ok := stationLocks[param]; ok {
+		lock.Lock()
+		defer lock.Unlock()
 	}
 
-	// Fetch new data
+	// cacheMutex guards the map only, never a fetch.
+	cacheMutex.Lock()
+	cachedResponse, found := cache[param]
+	cacheMutex.Unlock()
+
+	if found && time.Since(cachedResponse.CachedAt) < cacheTTL {
+		log.Printf("Cache hit for param: %s\n", param)
+		return cachedResponse.Data, generateETag(cachedResponse.Data), nil
+	}
+	log.Printf("Cache miss for param: %s, fetching new data\n", param)
+
 	data, err := fetchMetadata(param)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// Cache the new data
+	cacheMutex.Lock()
 	cache[param] = CachedResponse{Data: data, CachedAt: time.Now()}
-	log.Printf("New data cached for param: %s\n", param)
+	cacheMutex.Unlock()
 
 	return data, generateETag(data), nil
 }
@@ -205,40 +228,9 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("unknown station: %s", param)
 	}
 
-	url := fmt.Sprintf("%s/%d/%s", baseURL, station.ID, station.Format)
-	log.Printf("Fetching data from: %s\n", url)
-
-	client := &http.Client{}
-	req, err := http.NewRequest("GET", url, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error creating request for %s: %v", param, err)
-	}
-	req.Header.Set("Accept-Encoding", "gzip, deflate")
-
-	resp, err := client.Do(req)
+	data, err := fetchBody(liveURL(station), liveTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("error fetching data for %s: %v", param, err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("received non-200 response code for %s: %d", param, resp.StatusCode)
-	}
-
-	// Handle gzip-compressed responses
-	var reader io.Reader = resp.Body
-	if resp.Header.Get("Content-Encoding") == "gzip" {
-		gzReader, err := gzip.NewReader(resp.Body)
-		if err != nil {
-			return nil, fmt.Errorf("error creating gzip reader for %s: %v", param, err)
-		}
-		defer gzReader.Close()
-		reader = gzReader
-	}
-
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, fmt.Errorf("error reading response body for %s: %v", param, err)
 	}
 
 	var rawResponse map[string]interface{}
@@ -250,6 +242,11 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("received null response from FIP API for %s", param)
 	}
 
+	// Read the clock after the schedule: fetching it can take seconds.
+	songs := schedule(station)
+	heardAt := clock().Add(-streamDelay).Unix()
+	applySchedule(rawResponse, songs, heardAt)
+
 	transformed := transformResponse(rawResponse, param)
 
 	result, err := json.Marshal(transformed)
@@ -258,6 +255,47 @@ var fetchMetadata = func(param string) ([]byte, error) {
 	}
 
 	return result, nil
+}
+
+// fetchBody gets a Radio France answer within the given time and returns its
+// body, unpacked.
+func fetchBody(url string, timeout time.Duration) ([]byte, error) {
+	log.Printf("Fetching data from: %s\n", url)
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("error creating request: %v", err)
+	}
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("received non-200 response code: %d", resp.StatusCode)
+	}
+
+	// Handle gzip-compressed responses
+	var reader io.Reader = resp.Body
+	if resp.Header.Get("Content-Encoding") == "gzip" {
+		gzReader, err := gzip.NewReader(resp.Body)
+		if err != nil {
+			return nil, fmt.Errorf("error creating gzip reader: %v", err)
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("error reading response body: %v", err)
+	}
+	return data, nil
 }
 
 const visualBaseURL = "https://www.radiofrance.fr/pikapi/images"
@@ -294,6 +332,13 @@ func transformTrack(track map[string]interface{}) map[string]interface{} {
 	}
 	if v, ok := track["songUuid"]; ok {
 		result["songUuid"] = v
+	}
+
+	// Preserve the song details the schedule added
+	for _, key := range songDetailKeys {
+		if v, ok := track[key]; ok {
+			result[key] = v
+		}
 	}
 
 	return result

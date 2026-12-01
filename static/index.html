@@ -243,6 +243,18 @@
                 <code>visuals.card.src</code> the artwork.
             </p>
             <p>
+                When Radio France&rsquo;s schedule knows a track, the track
+                also carries <code>album</code>, <code>year</code>,
+                <code>label</code> and <code>link</code> (the track&rsquo;s
+                page at a music service). A detail the schedule lacks is left
+                out, and four stations have no schedule at all:
+                <code>fip_pop</code>, <code>fip_hiphop</code>,
+                <code>fip_cultes</code> and <code>fip_sacre_francais</code>.
+                The schedule also names the song on air once the previous one
+                has ended, and fills in <code>next</code> when the live answer
+                has none.
+            </p>
+            <p>
                 <code>now.media.sources</code> lists the station&rsquo;s live
                 audio streams, highest <code>bitrate</code> first, so a client
                 can start playback from the same response. The Radio France
@@ -255,6 +267,10 @@
   "visuals":    { "card": { "src": "https://www.radiofrance.fr/pikapi/images/..." } },
   "startTime":  1790017685,
   "endTime":    1790017895,
+  "album":      "Drift",
+  "year":       2026,
+  "label":      "A LABEL",
+  "link":       "https://music.apple.com/fr/album/...",
   "media": {
     "sources": [
       { "url": "https://icecast.radiofrance.fr/fip-hifi.aac",  "bitrate": 192, "format": "aac" },
