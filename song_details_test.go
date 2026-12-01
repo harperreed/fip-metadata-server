@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -35,16 +36,32 @@ const scheduleJSON = `{
   }
 }`
 
+// apiStub is a stand-in for Radio France's API.
+type apiStub struct {
+	// scheduleRequests counts the requests for the schedule.
+	scheduleRequests atomic.Int64
+	// scheduleDelay makes the schedule answer late.
+	scheduleDelay time.Duration
+}
+
 // fakeAPI serves a live answer and a schedule answer the way Radio France
 // does, on /livemeta/live/... and /livemeta/pull/... . An empty schedule
 // answers 404, as Radio France does for the stations it has no schedule for.
-func fakeAPI(t *testing.T, live, schedule string) {
+// The schedules remembered from earlier tests are forgotten.
+func fakeAPI(t *testing.T, live, schedule string) *apiStub {
 	t.Helper()
+	stub := &apiStub{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasPrefix(r.URL.Path, "/livemeta/live/"):
 			_, _ = w.Write([]byte(live))
-		case strings.HasPrefix(r.URL.Path, "/livemeta/pull/") && schedule != "":
+		case strings.HasPrefix(r.URL.Path, "/livemeta/pull/"):
+			stub.scheduleRequests.Add(1)
+			time.Sleep(stub.scheduleDelay)
+			if schedule == "" {
+				http.NotFound(w, r)
+				return
+			}
 			_, _ = w.Write([]byte(schedule))
 		default:
 			http.NotFound(w, r)
@@ -52,10 +69,13 @@ func fakeAPI(t *testing.T, live, schedule string) {
 	}))
 	originalBaseURL := baseURL
 	baseURL = server.URL + "/livemeta"
+	forgetSchedules()
 	t.Cleanup(func() {
 		baseURL = originalBaseURL
+		forgetSchedules()
 		server.Close()
 	})
+	return stub
 }
 
 // setClock fixes the server's idea of the current time for one test.
@@ -366,5 +386,96 @@ func TestNextSkipsSongsThatHaveEnded(t *testing.T) {
 	resp := fetchTracks(t, "fip_rock")
 	if got := title(t, track(t, resp, "next"), "firstLine"); got != "Third Song" {
 		t.Errorf("next.firstLine.title = %q, want Third Song", got)
+	}
+}
+
+// liveFirstSong is a live answer that names the first scheduled song.
+const liveFirstSong = `{
+  "now": {"firstLine": "First Song", "secondLine": "First Artist", "songUuid": "song-1",
+          "startTime": 1700000000, "endTime": 1700000300},
+  "next": [], "prev": []
+}`
+
+func TestSongChangeWaitsForTheStreamDelay(t *testing.T) {
+	// The schedule times songs by the studio. Listeners hear the stream
+	// streamDelay later, so the first song is still in their ears just after
+	// its scheduled end.
+	fakeAPI(t, liveFirstSong, scheduleJSON)
+
+	setClock(t, 1700000300+int64(streamDelay.Seconds())-1)
+	if got := title(t, track(t, fetchTracks(t, "fip_rock"), "now"), "firstLine"); got != "First Song" {
+		t.Errorf("before the delay has passed, now = %q, want First Song", got)
+	}
+
+	setClock(t, 1700000300+int64(streamDelay.Seconds()))
+	if got := title(t, track(t, fetchTracks(t, "fip_rock"), "now"), "firstLine"); got != "Second Song" {
+		t.Errorf("once the delay has passed, now = %q, want Second Song", got)
+	}
+}
+
+func TestScheduleFetchedOncePerInterval(t *testing.T) {
+	stub := fakeAPI(t, liveFirstSong, scheduleJSON)
+	start := int64(1700000100)
+
+	setClock(t, start)
+	fetchTracks(t, "fip_rock")
+	fetchTracks(t, "fip_rock")
+	if got := stub.scheduleRequests.Load(); got != 1 {
+		t.Errorf("two fetches in a row asked for the schedule %d times, want 1", got)
+	}
+
+	// Another station has its own schedule.
+	fetchTracks(t, "fip_jazz")
+	if got := stub.scheduleRequests.Load(); got != 2 {
+		t.Errorf("a second station should fetch its own schedule, got %d requests", got)
+	}
+
+	setClock(t, start+int64(scheduleTTL.Seconds()))
+	now := track(t, fetchTracks(t, "fip_rock"), "now")
+	if got := stub.scheduleRequests.Load(); got != 3 {
+		t.Errorf("after the interval the schedule should be fetched again, got %d requests", got)
+	}
+	if now["album"] != "First Album" {
+		t.Errorf("now.album = %v, want First Album", now["album"])
+	}
+}
+
+func TestMissingScheduleNotAskedForOnEveryRequest(t *testing.T) {
+	stub := fakeAPI(t, liveFirstSong, "")
+	start := int64(1700000100)
+
+	setClock(t, start)
+	fetchTracks(t, "fip_pop")
+	setClock(t, start+int64(scheduleTTL.Seconds()))
+	fetchTracks(t, "fip_pop")
+	if got := stub.scheduleRequests.Load(); got != 1 {
+		t.Errorf("a station without a schedule was asked %d times, want 1", got)
+	}
+
+	setClock(t, start+int64(scheduleRetryAfter.Seconds()))
+	fetchTracks(t, "fip_pop")
+	if got := stub.scheduleRequests.Load(); got != 2 {
+		t.Errorf("after the retry interval the schedule should be asked for again, got %d requests", got)
+	}
+}
+
+func TestSlowScheduleDoesNotHoldUpTheLiveAnswer(t *testing.T) {
+	stub := fakeAPI(t, liveFirstSong, scheduleJSON)
+	stub.scheduleDelay = 500 * time.Millisecond
+	originalTimeout := scheduleTimeout
+	scheduleTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { scheduleTimeout = originalTimeout })
+	setClock(t, 1700000100)
+
+	started := time.Now()
+	now := track(t, fetchTracks(t, "fip_rock"), "now")
+	if elapsed := time.Since(started); elapsed > 400*time.Millisecond {
+		t.Errorf("the fetch waited %v for a slow schedule", elapsed)
+	}
+	if got := title(t, now, "firstLine"); got != "First Song" {
+		t.Errorf("now.firstLine.title = %q, want the live answer's First Song", got)
+	}
+	if _, ok := now["album"]; ok {
+		t.Errorf("no schedule arrived, so no album expected, got %v", now["album"])
 	}
 }

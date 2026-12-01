@@ -8,7 +8,75 @@ import (
 	"log"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
+
+var (
+	// streamDelay is how far the audio trails the schedule's clock. The
+	// schedule times a song by the studio; a listener hears it after the
+	// stream's own delay and the player's buffer. Eight seconds is the value
+	// Music Assistant's FIP provider uses for these streams.
+	streamDelay = 8 * time.Second
+
+	// scheduleTTL is how long a channel's schedule is reused. It is longer
+	// than the live answer's cache because the schedule changes once a song.
+	scheduleTTL = 10 * time.Second
+
+	// scheduleRetryAfter is how long a channel goes without a schedule after
+	// a failed fetch. Four channels have none at all, and a broken schedule
+	// service must not slow down every request for the live answer.
+	scheduleRetryAfter = time.Minute
+
+	// scheduleTimeout bounds a request for a schedule. It is short because
+	// the schedule only adds to the live answer.
+	scheduleTimeout = 3 * time.Second
+
+	// schedules remembers each channel's schedule by station ID.
+	schedules      = map[int]cachedSchedule{}
+	schedulesMutex sync.Mutex
+)
+
+// cachedSchedule is a channel's songs and the time until which they are reused.
+type cachedSchedule struct {
+	songs      []scheduledSong
+	validUntil time.Time
+}
+
+// forgetSchedules drops every remembered schedule.
+func forgetSchedules() {
+	schedulesMutex.Lock()
+	defer schedulesMutex.Unlock()
+	schedules = map[int]cachedSchedule{}
+}
+
+// schedule returns a channel's songs, ordered by start, from memory when they
+// are fresh enough. A channel without a schedule has no songs.
+//
+// The lock guards the memory only, not the fetch. Requests for one channel
+// already wait for each other in getCachedData.
+func schedule(station stationConfig) []scheduledSong {
+	at := clock()
+
+	schedulesMutex.Lock()
+	cached, found := schedules[station.ID]
+	schedulesMutex.Unlock()
+	if found && at.Before(cached.validUntil) {
+		return cached.songs
+	}
+
+	songs, err := fetchSchedule(station)
+	validFor := scheduleTTL
+	if err != nil {
+		log.Printf("No schedule for station %d: %v", station.ID, err)
+		validFor = scheduleRetryAfter
+	}
+
+	schedulesMutex.Lock()
+	schedules[station.ID] = cachedSchedule{songs: songs, validUntil: at.Add(validFor)}
+	schedulesMutex.Unlock()
+	return songs
+}
 
 // songDetailKeys are the fields the schedule adds to a track of the response.
 // A detail the schedule does not have is left out.
@@ -75,21 +143,14 @@ func scheduleURL(station stationConfig) string {
 	return fmt.Sprintf("%s/pull/%d", baseURL, station.ID)
 }
 
-// fetchSchedule gets a channel's songs, ordered by start. The schedule only
-// adds to the live answer, and Radio France has none for some channels (it
-// answers 404), so a failure is logged and yields no songs.
-func fetchSchedule(station stationConfig) []scheduledSong {
-	data, err := fetchBody(scheduleURL(station))
+// fetchSchedule gets a channel's songs from Radio France, ordered by start.
+// Radio France has no schedule for some channels and answers 404 for them.
+func fetchSchedule(station stationConfig) ([]scheduledSong, error) {
+	data, err := fetchBody(scheduleURL(station), scheduleTimeout)
 	if err != nil {
-		log.Printf("No schedule for station %d: %v", station.ID, err)
-		return nil
+		return nil, err
 	}
-	songs, err := parseSchedule(data)
-	if err != nil {
-		log.Printf("Unreadable schedule for station %d: %v", station.ID, err)
-		return nil
-	}
-	return songs
+	return parseSchedule(data)
 }
 
 // parseSchedule reads the songs out of a schedule answer, ordered by start.
@@ -127,7 +188,7 @@ func parseSchedule(data []byte) ([]scheduledSong, error) {
 //     such a song a "next" that repeats "now" is dropped;
 //   - every track the schedule knows gets its details (songDetailKeys).
 //
-// at is the current time in Unix seconds.
+// at is the time whose audio the listener hears now, in Unix seconds.
 func applySchedule(raw map[string]interface{}, songs []scheduledSong, at int64) {
 	if len(songs) == 0 {
 		return

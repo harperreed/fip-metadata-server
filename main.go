@@ -4,6 +4,7 @@ package main
 
 import (
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -43,9 +44,9 @@ var (
 	cacheTTL   = 1 * time.Second // Cache Time-To-Live
 	baseURL    = "https://api.radiofrance.fr/livemeta"
 
-	// httpClient is shared by every request to Radio France. Fetches run under
-	// the cache lock, so a request without a timeout could stall every client.
-	httpClient = &http.Client{Timeout: 10 * time.Second}
+	// liveTimeout bounds a request for a channel's now-playing answer. The
+	// channel's other requests wait for it, so it must not hang.
+	liveTimeout = 10 * time.Second
 
 	// clock tells the current time; tests replace it.
 	clock = time.Now
@@ -180,34 +181,42 @@ func handler(w http.ResponseWriter, r *http.Request) {
 
 }
 
+// stationLocks holds one lock per channel. A channel's lock makes its
+// requests share one fetch, and a slow fetch holds up that channel only.
+var stationLocks = func() map[string]*sync.Mutex {
+	locks := make(map[string]*sync.Mutex, len(stationMap))
+	for station := range stationMap {
+		locks[station] = &sync.Mutex{}
+	}
+	return locks
+}()
+
 func getCachedData(param string) ([]byte, string, error) {
-	cacheMutex.Lock()
-	defer cacheMutex.Unlock()
-
-	log.Printf("Checking cache for param: %s\n", param)
-
-	// Check if data is cached and still valid
-	if cachedResponse, found := cache[param]; found {
-		if time.Since(cachedResponse.CachedAt) < cacheTTL {
-			log.Printf("Cache hit for param: %s\n", param)
-			return cachedResponse.Data, generateETag(cachedResponse.Data), nil
-		}
-		// Remove stale cache
-		log.Printf("Cache expired for param: %s, fetching new data\n", param)
-		delete(cache, param)
-	} else {
-		log.Printf("Cache miss for param: %s\n", param)
+	// An unknown channel has no lock: its fetch fails without a request.
+	if lock, ok := stationLocks[param]; ok {
+		lock.Lock()
+		defer lock.Unlock()
 	}
 
-	// Fetch new data
+	// cacheMutex guards the map only, never a fetch.
+	cacheMutex.Lock()
+	cachedResponse, found := cache[param]
+	cacheMutex.Unlock()
+
+	if found && time.Since(cachedResponse.CachedAt) < cacheTTL {
+		log.Printf("Cache hit for param: %s\n", param)
+		return cachedResponse.Data, generateETag(cachedResponse.Data), nil
+	}
+	log.Printf("Cache miss for param: %s, fetching new data\n", param)
+
 	data, err := fetchMetadata(param)
 	if err != nil {
 		return nil, "", err
 	}
 
-	// Cache the new data
+	cacheMutex.Lock()
 	cache[param] = CachedResponse{Data: data, CachedAt: time.Now()}
-	log.Printf("New data cached for param: %s\n", param)
+	cacheMutex.Unlock()
 
 	return data, generateETag(data), nil
 }
@@ -219,7 +228,7 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("unknown station: %s", param)
 	}
 
-	data, err := fetchBody(liveURL(station))
+	data, err := fetchBody(liveURL(station), liveTimeout)
 	if err != nil {
 		return nil, fmt.Errorf("error fetching data for %s: %v", param, err)
 	}
@@ -233,7 +242,8 @@ var fetchMetadata = func(param string) ([]byte, error) {
 		return nil, fmt.Errorf("received null response from FIP API for %s", param)
 	}
 
-	applySchedule(rawResponse, fetchSchedule(station), clock().Unix())
+	heardAt := clock().Add(-streamDelay).Unix()
+	applySchedule(rawResponse, schedule(station), heardAt)
 
 	transformed := transformResponse(rawResponse, param)
 
@@ -245,17 +255,20 @@ var fetchMetadata = func(param string) ([]byte, error) {
 	return result, nil
 }
 
-// fetchBody gets a Radio France answer and returns its body, unpacked.
-func fetchBody(url string) ([]byte, error) {
+// fetchBody gets a Radio France answer within the given time and returns its
+// body, unpacked.
+func fetchBody(url string, timeout time.Duration) ([]byte, error) {
 	log.Printf("Fetching data from: %s\n", url)
 
-	req, err := http.NewRequest("GET", url, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("error creating request: %v", err)
 	}
 	req.Header.Set("Accept-Encoding", "gzip, deflate")
 
-	resp, err := httpClient.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

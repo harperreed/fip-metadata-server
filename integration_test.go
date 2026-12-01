@@ -135,7 +135,10 @@ func testAllStations(t *testing.T, cfg *TestIntegrationConfig) {
 // testSchedule checks that Radio France still serves the schedule in the
 // shape the song details are read from.
 func testSchedule(t *testing.T, cfg *TestIntegrationConfig) {
-	songs := fetchSchedule(stationMap["fip_rock"])
+	songs, err := fetchSchedule(stationMap["fip_rock"])
+	if err != nil {
+		t.Fatalf("Failed to fetch the schedule of fip_rock: %v", err)
+	}
 	if len(songs) == 0 {
 		t.Fatal("expected the schedule of fip_rock to list songs")
 	}
